@@ -617,6 +617,15 @@ internal sealed class AppSettingsWindowViewModel : INotifyPropertyChanged, INoti
         EnsureNotBusy();
         cancellationToken.ThrowIfCancellationRequested();
         var settingsWereSaved = false;
+        var progressGate = new object();
+        var acceptProgress = true;
+        void StopProgress()
+        {
+            // Progress<T> may dispatch on the thread pool when no UI context was
+            // captured. Closing the gate also waits for an already accepted update
+            // BEFORE writing terminal status; a reference check alone races here.
+            lock (progressGate) acceptProgress = false;
+        }
         using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _toolCheckCancellationSource = linkedCancellation;
         OnPropertyChanged(nameof(CanCancel));
@@ -635,10 +644,13 @@ internal sealed class AppSettingsWindowViewModel : INotifyPropertyChanged, INoti
 
             var progress = new Progress<ManagedToolStartupProgress>(value =>
             {
-                if (ReferenceEquals(_toolCheckCancellationSource, linkedCancellation)
-                    && !linkedCancellation.IsCancellationRequested)
+                lock (progressGate)
                 {
-                    UpdateManagedToolProgress(value);
+                    if (acceptProgress && ReferenceEquals(_toolCheckCancellationSource, linkedCancellation)
+                        && !linkedCancellation.IsCancellationRequested)
+                    {
+                        UpdateManagedToolProgress(value);
+                    }
                 }
             });
             var toolWarnings = Array.Empty<string>();
@@ -654,6 +666,7 @@ internal sealed class AppSettingsWindowViewModel : INotifyPropertyChanged, INoti
                 forceCheck: imdbOnly);
             linkedCancellation.Token.ThrowIfCancellationRequested();
 
+            StopProgress();
             var warnings = toolWarnings.Concat(imdbResult.Warnings).ToArray();
             if (warnings.Length > 0)
             {
@@ -667,6 +680,7 @@ internal sealed class AppSettingsWindowViewModel : INotifyPropertyChanged, INoti
         }
         catch (OperationCanceledException) when (linkedCancellation.IsCancellationRequested)
         {
+            StopProgress();
             StatusText = imdbOnly ? "IMDb-Aktualisierung abgebrochen." : settingsWereSaved
                 ? "Einstellungen gespeichert; Ressourcenprüfung abgebrochen."
                 : "Einstellungen konnten nicht gespeichert werden.";
@@ -674,6 +688,7 @@ internal sealed class AppSettingsWindowViewModel : INotifyPropertyChanged, INoti
         }
         catch
         {
+            StopProgress();
             StatusText = imdbOnly ? "IMDb-Aktualisierung fehlgeschlagen." : settingsWereSaved
                 ? "Einstellungen gespeichert; Ressourcenprüfung fehlgeschlagen."
                 : "Einstellungen konnten nicht gespeichert werden.";
@@ -681,6 +696,7 @@ internal sealed class AppSettingsWindowViewModel : INotifyPropertyChanged, INoti
         }
         finally
         {
+            StopProgress();
             _toolCheckCancellationSource = null;
             try
             {

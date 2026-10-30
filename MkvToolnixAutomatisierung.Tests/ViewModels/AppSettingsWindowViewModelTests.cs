@@ -588,6 +588,69 @@ public sealed class AppSettingsWindowViewModelTests : IDisposable
         Assert.True(viewModel.IsInteractive);
     }
 
+    [Theory]
+    [InlineData("success", "Einstellungen gespeichert; Ressourcen bereit.")]
+    [InlineData("failure", "Einstellungen gespeichert; Ressourcenprüfung fehlgeschlagen.")]
+    [InlineData("cancel", "Einstellungen gespeichert; Ressourcenprüfung abgebrochen.")]
+    public async Task InFlightResourceProgressCannotOverwriteTerminalStatus(string outcome, string expectedStatus)
+    {
+        var installer = new ControlledManagedToolInstaller();
+        using var model = CreateViewModel(managedToolInstaller: installer);
+        using var canceled = new CancellationTokenSource();
+        using var releaseProgress = new ManualResetEventSlim();
+        var progressEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var progressApplied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var terminalSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callbackTimedOut = false;
+        model.ResourceProgress.PropertyChanged += (_, change) =>
+        {
+            if (change.PropertyName != nameof(StartupProgressWindowViewModel.StatusText)
+                || model.ResourceProgress.StatusText != "paused progress") return;
+            // Suspend after the VM's progress guard, but BEFORE that callback writes
+            // the outer StatusText. Completion must wait for this in-flight update.
+            progressEntered.TrySetResult();
+            callbackTimedOut = !releaseProgress.Wait(TimeSpan.FromSeconds(10));
+        };
+        model.PropertyChanged += (_, change) =>
+        {
+            if (change.PropertyName != nameof(AppSettingsWindowViewModel.StatusText)) return;
+            if (model.StatusText == "paused progress") progressApplied.TrySetResult();
+            if (model.StatusText == expectedStatus) terminalSeen.TrySetResult();
+        };
+
+        var operation = Task.Run(() => model.SaveSettingsAndEnsureManagedToolsAsync(canceled.Token));
+        Task? release = null;
+        try
+        {
+            await installer.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            installer.Progress!.Report(new("paused progress", null, 50, false));
+            await progressEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // The old implementation completes while the callback is suspended;
+            // the fixed implementation holds completion until it can close its gate.
+            release = Task.Run(async () =>
+            {
+                await Task.WhenAny(terminalSeen.Task, Task.Delay(200));
+                releaseProgress.Set();
+            });
+            if (outcome == "cancel") canceled.Cancel();
+            else if (outcome == "failure") installer.Completion.SetException(new IOException("test failure"));
+            else installer.Completion.SetResult(new([]));
+
+            if (outcome == "cancel") await Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation.WaitAsync(TimeSpan.FromSeconds(5)));
+            else if (outcome == "failure") await Assert.ThrowsAsync<IOException>(() => operation.WaitAsync(TimeSpan.FromSeconds(5)));
+            else await operation.WaitAsync(TimeSpan.FromSeconds(5));
+            await progressApplied.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(callbackTimedOut);
+            Assert.Equal(expectedStatus, model.StatusText);
+            Assert.True(model.IsInteractive);
+        }
+        finally
+        {
+            releaseProgress.Set();
+            if (release is not null) await release;
+        }
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_tempDirectory))
@@ -656,6 +719,21 @@ public sealed class AppSettingsWindowViewModelTests : IDisposable
             CallCount++;
             progress?.Report(new ManagedToolStartupProgress("Werkzeuge bereit", "Test", 100d, false));
             return Task.FromResult(new ManagedToolStartupResult([]));
+        }
+    }
+
+    private sealed class ControlledManagedToolInstaller : IManagedToolInstallerService
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<ManagedToolStartupResult> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public IProgress<ManagedToolStartupProgress>? Progress { get; private set; }
+
+        public Task<ManagedToolStartupResult> EnsureManagedToolsAsync(IProgress<ManagedToolStartupProgress>? progress = null,
+            CancellationToken cancellationToken = default)
+        {
+            Progress = progress;
+            Started.TrySetResult();
+            return Completion.Task.WaitAsync(cancellationToken);
         }
     }
 
